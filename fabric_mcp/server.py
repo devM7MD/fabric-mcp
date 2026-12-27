@@ -6,7 +6,10 @@ Domains:
 - notifications: freedesktop notification daemon (send/close)
 - power:       PowerProfiles (status, set profile)
 - bluetooth:   GNOME Bluetooth (adapter state, devices, power, scan)
-- window managers: i3/Sway, Hyprland and Niri (workspaces, windows, focus, raw commands)
+- window managers: i3/Sway, Hyprland and Niri (workspaces, windows, focus,
+  close/fullscreen/float, move, monitors, raw commands)
+- misc: spawn, generic dbus_call, screenshots (grim/slurp), clipboard
+  (wl-clipboard)
 """
 
 from __future__ import annotations
@@ -24,6 +27,14 @@ from fabric_mcp.context import (
     hyprland_dispatch,
     wm_workspaces,
 )
+
+#: Hyprland Lua dispatcher syntaxes (verified on Hyprland 0.57 with a Lua
+#: config) mapped against their legacy string forms.
+_LUA_DISPATCH = {
+    "close": ("hl.dsp.window.close()", "killactive"),
+    "fullscreen": ("hl.dsp.window.fullscreen({ action = \"toggle\" })", "fullscreen toggle"),
+    "float": ("hl.dsp.window.float({ action = \"toggle\" })", "togglefloating"),
+}
 
 mcp = FastMCP(
     "fabric-mcp",
@@ -575,6 +586,389 @@ def wm_command(command: str, window_manager: str = "auto") -> dict:
                 "reply": json.loads(bytes(reply.reply).decode()),
             }
         return {"error": f"unknown window manager '{wm}'"}
+    except Exception as e:
+        return _err(e)
+
+
+def _wm_dispatch(lua_key: str, legacy: str, i3_command: str, niri_action: dict) -> dict:
+    """Dispatch one action on the detected WM.
+
+    ``lua_key`` indexes :data:`_LUA_DISPATCH` (lua expression + legacy
+    form); the i3/niri columns are the equivalents for the other WMs.
+    """
+    wm = detect_window_manager()
+    if wm is None:
+        return {"error": "no supported window manager detected"}
+    if wm == "hyprland":
+        lua, legacy_form = _LUA_DISPATCH[lua_key]
+        return {"window_manager": wm, "ok": hyprland_dispatch(lua, legacy_form)}
+    if wm == "i3":
+        from fabric.i3.service import I3
+
+        reply = I3.send_command(i3_command)
+        return {"window_manager": wm, "ok": reply.is_ok}
+    if wm == "niri":
+        reply = context.niri().send_command({"Action": niri_action})
+        return {"window_manager": wm, "ok": reply.is_ok}
+    return {"error": f"unknown window manager '{wm}'"}
+
+
+@mcp.tool()
+def wm_close_active() -> dict:
+    """Close (kill) the focused window."""
+    try:
+        return _wm_dispatch("close", "killactive", "kill", {"CloseWindow": None})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def wm_fullscreen() -> dict:
+    """Toggle fullscreen on the focused window.
+
+    (Niri's IPC can only report/enable fullscreen, not query it, so there
+    this enables fullscreen; use wm_command to leave it.)
+    """
+    try:
+        return _wm_dispatch(
+            "fullscreen", "fullscreen toggle", "fullscreen toggle",
+            {"Fullscreen": {"fullscreen": True}},
+        )
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def wm_toggle_floating() -> dict:
+    """Toggle floating mode on the focused window."""
+    try:
+        return _wm_dispatch(
+            "float", "togglefloating", "floating toggle",
+            {"ToggleWindowFloating": None},
+        )
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def wm_move_active_to_workspace(workspace: str) -> dict:
+    """Move the focused window to another workspace (without following)."""
+    try:
+        return _move_active(workspace)
+    except Exception as e:
+        return _err(e)
+
+
+def _move_active(workspace: str) -> dict:
+    wm = detect_window_manager()
+    if wm is None:
+        return {"error": "no supported window manager detected"}
+    if wm == "hyprland":
+        ok = hyprland_dispatch(
+            f'hl.dsp.window.move({{ workspace = "{workspace}" }})',
+            f"movetoworkspace {workspace}",
+        )
+        return {"window_manager": wm, "ok": ok}
+    if wm == "i3":
+        from fabric.i3.service import I3
+
+        reply = I3.send_command(f'move window to workspace "{workspace}"')
+        return {"window_manager": wm, "ok": reply.is_ok}
+    if wm == "niri":
+        reply = context.niri().send_command(
+            {"Action": {"MoveWindowToWorkspace": {"reference": {"Name": workspace}}}}
+        )
+        return {"window_manager": wm, "ok": reply.is_ok}
+    return {"error": f"unknown window manager '{wm}'"}
+
+
+@mcp.tool()
+def wm_monitors() -> dict:
+    """List monitors/displays: name, resolution, scale and the active
+    workspace on each (Hyprland; i3/Niri report workspace geometry/output
+    instead)."""
+    try:
+        wm = detect_window_manager()
+        if wm == "hyprland":
+            monitors = [
+                {
+                    "id": m.get("id"),
+                    "name": m.get("name"),
+                    "description": m.get("description"),
+                    "width": m.get("width"),
+                    "height": m.get("height"),
+                    "refresh_rate": m.get("refreshRate"),
+                    "x": m.get("x"),
+                    "y": m.get("y"),
+                    "scale": m.get("scale"),
+                    "focused": bool(m.get("focused")),
+                    "active_workspace": (m.get("activeWorkspace") or {}).get("id"),
+                }
+                for m in hyprctl(["monitors"])
+            ]
+            return {"window_manager": "hyprland", "monitors": monitors}
+        if wm == "i3":
+            from fabric.i3.service import I3
+
+            reply = I3.send_command("workspaces")
+            return {
+                "window_manager": "i3",
+                "workspaces": [
+                    {
+                        "name": w.get("name"),
+                        "focused": bool(w.get("focused")),
+                        "rect": w.get("rect"),
+                    }
+                    for w in reply.reply
+                ],
+            }
+        if wm == "niri":
+            _, workspaces = wm_workspaces()
+            return {
+                "window_manager": "niri",
+                "outputs": sorted(
+                    {
+                        w.get("output")
+                        for w in workspaces
+                        if isinstance(w, dict) and w.get("output")
+                    }
+                ),
+                "workspaces": workspaces,
+            }
+        return {"error": "no supported window manager detected"}
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def wm_active_window() -> dict:
+    """The focused window and the active workspace of the detected WM."""
+    try:
+        wm = detect_window_manager()
+        if wm == "hyprland":
+            window = hyprctl(["activewindow"])
+            workspace = hyprctl(["activeworkspace"])
+            return {
+                "window_manager": wm,
+                "window": (
+                    {
+                        "address": window.get("address"),
+                        "class": window.get("class"),
+                        "title": window.get("title"),
+                        "pid": window.get("pid"),
+                        "workspace": (window.get("workspace") or {}).get("name"),
+                        "fullscreen": bool(window.get("fullscreen")),
+                        "floating": bool(window.get("floating")),
+                    }
+                    if isinstance(window, dict)
+                    else window
+                ),
+                "workspace": (
+                    {
+                        "id": workspace.get("id"),
+                        "name": workspace.get("name"),
+                        "monitor": workspace.get("monitor"),
+                    }
+                    if isinstance(workspace, dict)
+                    else workspace
+                ),
+            }
+        if wm == "i3":
+            from fabric.i3.service import I3
+
+            reply = I3.send_command("tree")
+            found: dict = {}
+
+            def walk(node, workspace: str):
+                if node.get("type") == "workspace":
+                    workspace = node.get("name", workspace)
+                if node.get("focused") and node.get("window") is not None:
+                    found.update(
+                        {
+                            "id": node.get("id"),
+                            "name": node.get("name"),
+                            "app_id": (node.get("window_properties") or {}).get(
+                                "class"
+                            ),
+                            "workspace": workspace,
+                        }
+                    )
+                for child in node.get("nodes", []) + node.get(
+                    "floating_nodes", []
+                ):
+                    walk(child, workspace)
+
+            for node in reply.reply:
+                walk(node)
+            return {"window_manager": wm, "window": found or None}
+        if wm == "niri":
+            reply = context.niri().send_command({"Windows": None})
+            if reply.is_ok:
+                data = json.loads(bytes(reply.reply).decode())
+                for item in data.get("Ok", []):
+                    window = item.get("Window", item)
+                    if window.get("is_focused"):
+                        return {"window_manager": wm, "window": window}
+            return {"window_manager": wm, "window": None}
+        return {"error": "no supported window manager detected"}
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def spawn(command: str, args: list[str] | None = None) -> dict:
+    """Spawn a process detached from the MCP server (e.g. `spawn("firefox")`
+    or `spawn("alacritty", ["-e", "htop"])`). The WM picks it up like any
+    other Wayland/X11 client."""
+    import subprocess
+
+    try:
+        cmd = [command, *(args or [])]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return {"pid": proc.pid, "command": cmd}
+    except Exception as e:
+        return _err(e)
+
+
+# ---------------------------------------------------------------------- dbus
+
+
+def _dbus_sig(value: Any) -> str:
+    if isinstance(value, bool):
+        return "b"
+    if isinstance(value, int):
+        return "i"
+    if isinstance(value, float):
+        return "d"
+    if isinstance(value, str):
+        return "s"
+    if isinstance(value, dict):
+        return "a{sv}"
+    if isinstance(value, list):
+        return "as" if all(isinstance(v, str) for v in value) else "aa{sv}"
+    return "s"
+
+
+def _dbus_params_variant(params: list):
+    """Build a GLib.Variant from a JSON-decoded list of arguments.
+
+    A single argument is passed bare; several are packed into a tuple.
+    """
+    from gi.repository import GLib
+
+    if len(params) == 1:
+        return GLib.Variant(_dbus_sig(params[0]), params[0])
+    sig = "".join(_dbus_sig(p) for p in params)
+    return GLib.Variant(f"({sig})", params)
+
+
+@mcp.tool()
+def dbus_call(
+    destination: str,
+    object_path: str,
+    interface: str,
+    method: str,
+    params: str = "",
+    reply_type: str = "",
+    bus: str = "session",
+) -> dict:
+    """Call a D-Bus method on any bus and return the unpacked reply.
+
+    - params: JSON array of arguments, e.g. ``'["HDMI-A-1", 1920]'`` or
+      ``'[1, "name"]'``; ints map to i, floats to d, strings to s, bools to
+      b, dicts to a{sv}, lists of strings to as. Empty = no parameters.
+    - reply_type: expected GVariant type of the reply, e.g. ``"s"`` or
+      ``"(susssasa{sv}i)"``; empty = whatever comes back.
+    - bus: "session" or "system".
+
+    Example: list Fabric services without the fabric-specific tool::
+
+        dbus_call("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                  "org.freedesktop.DBus", "ListNames")
+    """
+    from gi.repository import GLib, Gio
+
+    try:
+        conn = context.session_bus() if bus != "system" else context.system_bus()
+        param_variant = _dbus_params_variant(json.loads(params)) if params else None
+        result = conn.call_sync(
+            destination,
+            object_path,
+            interface,
+            method,
+            param_variant,
+            GLib.VariantType(reply_type) if reply_type else None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+        )
+        return {"reply": json.loads(json.dumps(result.unpack(), default=str))}
+    except Exception as e:
+        return _err(e)
+
+
+# -------------------------------------------------------- screenshots & clipboard
+
+
+@mcp.tool()
+def screenshot(path: str = "", region: bool = False) -> dict:
+    """Take a screenshot with grim (Wayland) and save it as a PNG.
+
+    region=True selects an area interactively via slurp. path: destination
+    file (default: a timestamped file in the system temp dir). Returns the
+    path — feed it to an image-capable tool to view it.
+    """
+    import os
+    import subprocess
+    import tempfile
+    import time
+
+    try:
+        if not path:
+            path = os.path.join(
+                tempfile.gettempdir(), f"fabric-mcp-{int(time.time())}.png"
+            )
+        if region:
+            geometry = subprocess.run(
+                ["slurp"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            if not geometry:
+                return {"error": "slurp: no region selected"}
+            subprocess.run(["grim", "-g", geometry, path], check=True)
+        else:
+            subprocess.run(["grim", path], check=True)
+        return {"path": path, "bytes": os.path.getsize(path)}
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def clipboard_set(text: str) -> dict:
+    """Copy text into the Wayland clipboard (wl-copy)."""
+    import subprocess
+
+    try:
+        subprocess.run(["wl-copy"], input=text, text=True, check=True)
+        return {"copied": len(text), "preview": text[:120]}
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def clipboard_get(max_chars: int = 2000) -> dict:
+    """Read the current Wayland clipboard contents (wl-paste)."""
+    import subprocess
+
+    try:
+        text = subprocess.run(
+            ["wl-paste", "--no-newline"], capture_output=True, text=True, check=True
+        ).stdout
+        return {"text": text[:max_chars], "truncated": len(text) > max_chars}
     except Exception as e:
         return _err(e)
 
