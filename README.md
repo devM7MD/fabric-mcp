@@ -1,7 +1,7 @@
 # fabric-mcp
 
 An [MCP](https://modelcontextprotocol.io) server exposing the desktop
-services of the [Fabric framework](https://github.com/fabric-desktop/fabric)
+services of the [Fabric framework](https://github.com/fabric-development/fabric)
 as tools: audio, notifications, power profiles, bluetooth, and window-manager
 control (i3/Sway, Hyprland, Niri).
 
